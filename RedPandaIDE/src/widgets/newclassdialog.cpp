@@ -133,13 +133,16 @@ void NewClassCandidatesModel::fillClasses()
         return;
     if (!mParser->freeze())
         return;
-    foreach( const PStatement& s, mParser->statementList().childrenStatements()) {
+    foreach( const PStatement &s, mParser->statementList().childrenStatements()) {
+        if (!s)
+            continue;
         if (s->kind==StatementKind::Class
-                && s->inProject()
+                && statementInProject(s)
                 && !s->command.startsWith("_")
                 && !s->command.contains("<")
                 && !mClassNames.contains(s->fullName)) {
-            if (isC_CPPHeaderFile(getFileType(s->fileName))){
+            StatementOccurrence declaration = statementDeclarationForNavigation(s, QString());
+            if (isC_CPPHeaderFile(getFileType(declaration.fileName))){
                 mCandidates.append(s);
                 mClassNames.insert(s->fullName);
             }
@@ -158,13 +161,16 @@ void NewClassCandidatesModel::fillClasses()
 
 void NewClassCandidatesModel::fillClassesInNamespace(PStatement ns)
 {
-    foreach( const PStatement& s, mParser->statementList().childrenStatements(ns)) {
+    foreach( const PStatement &s, mParser->statementList().childrenStatements(ns)) {
+        if (!s)
+            continue;
         if (s->kind==StatementKind::Class
-                && s->inProject()
+                && statementInProject(s)
                 && !s->command.startsWith("_")
                 && !s->command.contains("<")
                 && !mClassNames.contains(s->fullName)) {
-            if (isC_CPPHeaderFile(getFileType(s->fileName))) {
+            StatementOccurrence declaration = statementDeclarationForNavigation(s, QString());
+            if (isC_CPPHeaderFile(getFileType(declaration.fileName))) {
                 mCandidates.append(s);
                 mClassNames.insert(s->fullName);
             }

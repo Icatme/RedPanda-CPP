@@ -32,6 +32,8 @@
 #include <QMimeData>
 #include <QScreen>
 #include <QStyleFactory>
+#include <QPainter>
+#include <QStyleOption>
 #include <QTcpSocket>
 #include <QTemporaryFile>
 #include <QTextBlock>
@@ -45,11 +47,15 @@
 #include <QScrollBar>
 #include <QTextDocumentFragment>
 #include <QActionGroup>
+#include <QDialogButtonBox>
+#include <QListWidget>
+#include <QVBoxLayout>
 
 #include "mainwindow.h"
 #include "ui_mainwindow.h"
 #include "editormanager.h"
-#include "editor.h"
+#include "editor/editor.h"
+#include "editor/cppexpressionextractor.h"
 #include "systemconsts.h"
 #include "settings.h"
 #include "qsynedit/constants.h"
@@ -100,10 +106,11 @@
 #include "settingsdialog/settingsdialog.h"
 #include "compiler/compilermanager.h"
 #include <qsynedit/document.h>
-#include "cpprefacter.h"
+#include "refactor/cpprefactor.h"
 
 #include "widgets/newprojectunitdialog.h"
 #include "widgets/searchinfiledialog.h"
+#include "search/searchresultreplacer.h"
 
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -115,6 +122,42 @@ static int findTabIndex(QTabWidget* tabWidget , QWidget* w) {
             return i;
     }    
     return -1;
+}
+
+static CppRefactor::ContentProvider openedEditorContentProvider(MainWindow *mainWindow)
+{
+    return [mainWindow](const QString &fileName, QStringList &buffer) {
+        int version;
+        return mainWindow->editorManager()->getContentFromOpenedEditor(fileName, buffer, version);
+    };
+}
+
+static CppRefactor::EditorProvider openedEditorProvider(MainWindow *mainWindow)
+{
+    return [mainWindow](const QString &fileName) {
+        return mainWindow->editorManager()->getOpenedEditor(fileName);
+    };
+}
+
+static QModelIndex classBrowserIndexForCurrentSymbol(
+        Editor *editor, const ClassBrowserModel *model)
+{
+    if (!editor || !model || !editor->parser() || !editor->parser()->enabled())
+        return QModelIndex();
+    QSynedit::CharPos pos = editor->caretPos();
+    PStatement statement = editor->parser()->findStatementOf(
+                editor->filename(),
+                CppExpressionExtractor::extract(editor, editor->syntaxer(), pos),
+                pos.line);
+    if (!statement)
+        return QModelIndex();
+    StatementOccurrence declaration = statementDeclarationForNavigation(
+                statement, editor->filename());
+    StatementOccurrence definition = statementDefinitionForNavigation(statement);
+    if (declaration.fileName != editor->filename()
+            && definition.fileName != editor->filename())
+        return QModelIndex();
+    return model->modelIndexForStatement(statement);
 }
 
 MainWindow* pMainWindow;
@@ -182,6 +225,15 @@ MainWindow::MainWindow(QWidget *parent)
                                  ui->EditorPanel, this);
     connect(mEditorManager, &EditorManager::editorClosed,
                this, &MainWindow::onEditorClosed);
+    mEditorManager->setAutoSaveEnvironment(
+                &pSettings->editor(),
+                [this] { return !mQuitting; },
+                [this] { return mProject != nullptr; },
+                [] { return QDateTime::currentDateTime(); });
+    connect(mEditorManager, &EditorManager::autoSaveFinished,
+            this, &MainWindow::onAutoSaveFinished);
+    connect(mEditorManager, &EditorManager::autoSaveError,
+            this, &MainWindow::onAutoSaveError);
     mProject = nullptr;
 
     mColorManager = std::make_unique<ColorManager>(&pSettings->dirs());
@@ -208,6 +260,8 @@ MainWindow::MainWindow(QWidget *parent)
     ui->toolbarCompilerSet->insertSeparator(ui->actionCompiler_Options);
     connect(mCompilerSet,QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &MainWindow::onCompilerSetChanged);
+    connect(&pSettings->compilerSets(), &CompilerSets::compilerSetChanged,
+            this, [this] { updateCompilerSet(); });
     //updateCompilerSet();
 
     mCompilerManager = new CompilerManager(this);
@@ -470,8 +524,6 @@ MainWindow::MainWindow(QWidget *parent)
 
     mClassBrowserModel->setColors(mStatementColors);
 
-    connect(&mAutoSaveTimer, &QTimer::timeout,
-            this, &MainWindow::onAutoSaveTimeout);
     resetAutoSaveTimer();
 
     connect(ui->menuFile, &QMenu::aboutToShow,
@@ -619,6 +671,9 @@ void MainWindow::updateEditorActions(const Editor *e)
 {
     if (mQuitting)
         return;
+    Q_ASSERT(e == nullptr || e == mEditorManager->getEditor());
+    // the wrap toggle tracks the current editor's own state
+    ui->actionWord_Wrap->setChecked(e ? e->wordWrap() : pSettings->editor().wordWrap());
     ui->menuCode->menuAction()->setVisible(mEditorManager->pageCount()>0);
     ui->menuEdit->menuAction()->setVisible(mEditorManager->pageCount()>0);
     ui->menuSelection->menuAction()->setVisible(mEditorManager->pageCount()>0);
@@ -706,8 +761,10 @@ void MainWindow::updateEditorActions(const Editor *e)
         ui->actionGoto_Declaration->setEnabled(false);
         ui->actionGoto_Definition->setEnabled(false);
         ui->actionFind_references->setEnabled(false);
+        ui->actionLocate_in_Class_Browser->setEnabled(false);
 
         ui->actionMove_To_Other_View->setEnabled(false);
+        ui->actionSplit_View->setEnabled(false);
         ui->actionC_C_Header->setEnabled(false);
         ui->actionC_File->setEnabled(false);
         ui->actionCPP_File->setEnabled(false);
@@ -776,7 +833,7 @@ void MainWindow::updateEditorActions(const Editor *e)
         ui->actionClose_All->setEnabled(true);
         ui->actionClose_Others->setEnabled(mEditorManager->pageCount()>1);
 
-        int line = e->caretY();
+        int line = e->caretLine();
         ui->actionToggle_Bookmark->setEnabled(e->lineCount()>0);
         ui->actionModify_Bookmark_Description->setEnabled(e->hasBookmark(line));
 
@@ -797,7 +854,10 @@ void MainWindow::updateEditorActions(const Editor *e)
         ui->actionGoto_Declaration->setEnabled(e->parser()!=nullptr);
         ui->actionGoto_Definition->setEnabled(e->parser()!=nullptr);
         ui->actionFind_references->setEnabled(e->parser()!=nullptr);
+        ui->actionLocate_in_Class_Browser->setEnabled(
+                    e->parser() && e->parser()->enabled());
         ui->actionMove_To_Other_View->setEnabled(editorManager()->pageCount()>1);
+        ui->actionSplit_View->setEnabled(editorManager()->peerOf(e)==nullptr);
 
         ui->actionC_C_Header->setEnabled(true);
         ui->actionC_File->setEnabled(true);
@@ -1069,6 +1129,50 @@ void MainWindow::updateFileTypeActions(const Editor* e)
 
 }
 
+namespace {
+
+class MoLoFusionStyle final : public DarkFusionStyle {
+public:
+    void drawPrimitive(PrimitiveElement element, const QStyleOption *option,
+                       QPainter *painter, const QWidget *widget) const override
+    {
+        if (element != PE_IndicatorCheckBox || !(option->state & State_Enabled)) {
+            DarkFusionStyle::drawPrimitive(element, option, painter, widget);
+            return;
+        }
+
+        const bool checked = option->state.testFlag(State_On);
+        const bool mixed = option->state.testFlag(State_NoChange);
+        const bool focused = option->state.testFlag(State_HasFocus)
+                             && option->state.testFlag(State_KeyboardFocusChange);
+        const QColor border(QStringLiteral("#a2aab6"));
+        const QRectF box = QRectF(option->rect).adjusted(1, 1, -1, -1);
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing);
+        painter->setPen(QPen(focused ? Qt::white : border, focused ? 2 : 1.5));
+        painter->setBrush(checked || mixed ? QColor(QStringLiteral("#252525")) : option->palette.base().color());
+        painter->drawRoundedRect(box, 2, 2);
+
+        if (checked || mixed) {
+            painter->setPen(QPen(Qt::white, 2, Qt::SolidLine,
+                                 Qt::RoundCap, Qt::RoundJoin));
+            const auto point = [&box](qreal x, qreal y) {
+                return box.topLeft() + QPointF(x * box.width(), y * box.height());
+            };
+            if (mixed)
+                painter->drawLine(point(0.25, 0.50), point(0.75, 0.50));
+            else {
+                QPolygonF checkMark;
+                checkMark << point(0.23, 0.50) << point(0.43, 0.70) << point(0.77, 0.30);
+                painter->drawPolyline(checkMark);
+            }
+        }
+        painter->restore();
+    }
+};
+
+} // namespace
+
 void MainWindow::applySettings()
 {
     ThemeManager themeManager;
@@ -1090,7 +1194,9 @@ void MainWindow::applySettings()
     }
 #endif
     const QString& style = appTheme->style();
-    if (style == "RedPandaDarkFusion")
+    if (style == "RedPandaDarkFusion" && pSettings->environment().theme() == "molo")
+        QApplication::setStyle(new MoLoFusionStyle());
+    else if (style == "RedPandaDarkFusion")
         QApplication::setStyle(new DarkFusionStyle());//app takes the onwership
     else if (style == "RedPandaLightFusion")
         QApplication::setStyle(new LightFusionStyle());//app takes the onwership
@@ -1178,6 +1284,7 @@ void MainWindow::applyUISettings()
     ui->tabMessages->setVisible(settings.showToolWindowBars());
     ui->actionStatus_Bar->setChecked(settings.showStatusBar());
     ui->statusbar->setVisible(settings.showStatusBar());
+    ui->actionWord_Wrap->setChecked(pSettings->editor().wordWrap());
 
     ui->actionProject->setChecked(settings.showProject());
     showHideInfosTab(ui->tabProject,settings.showProject());
@@ -1337,10 +1444,27 @@ void MainWindow::removeInfosForEditor()
     updateForStatusbarModeInfo(nullptr);
 }
 
-void MainWindow::onOpenFileRequested(
+void MainWindow::openFileWithContext(
         const QString &filename, FileType fileType,
-        const QString &contextFile, const QSynedit::CharPos& caretPos)
+        QString contextFile, const QSynedit::CharPos& caretPos)
 {
+    Editor *sourceEditor = qobject_cast<Editor *>(sender());
+    if (!sourceEditor)
+        sourceEditor = mEditorManager->getEditor();
+    if (sourceEditor && (isC_CPPSourceFile(sourceEditor->fileType())
+                         || isC_CPPHeaderFile(sourceEditor->fileType()))) {
+        if (!isC_CPPHeaderFile(fileType) && !isC_CPPSourceFile(fileType))
+            fileType = FileType::CCppHeader;
+        if (isC_CPPHeaderFile(fileType) && contextFile.isEmpty()) {
+            if (isC_CPPSourceFile(sourceEditor->fileType())) {
+                contextFile = sourceEditor->filename();
+            } else {
+                contextFile = sourceEditor->contextFile();
+                if (contextFile.isEmpty())
+                    contextFile = sourceEditor->filename();
+            }
+        }
+    }
     Editor *e=openFile(filename, true, fileType, contextFile);
     if (e) {
         mEditorManager->activeEditorAndSetCaret(e,caretPos);
@@ -1417,8 +1541,12 @@ void MainWindow::executeTool(PToolItem item)
         break;
     case ToolItemOutputTarget::RepalceWholeDocument:
         e=mEditorManager->getEditor();
-        if (e)
+        if (e) {
             e->replaceContent(errorMessage + byteArrayToString(output, item->isUTF8));
+            e->reparse();
+            e->checkSyntaxInBack();
+            e->reparseTodo();
+        }
         break;
     case ToolItemOutputTarget::ReplaceCurrentSelection:
         e=mEditorManager->getEditor();
@@ -1601,15 +1729,26 @@ void MainWindow::rebuildOpenedFileHisotryMenu()
             QString filename = record->filename;
             //menu takes the ownership
             QAction* action = new QAction(filename,mMenuRecentFiles);
-            connect(action, &QAction::triggered, [filename,this](bool){
-                openFile(filename);
+            connect(action, &QAction::triggered, this, [filename,this](bool){
+                Editor *editor = openFile(filename);
+                if (!editor)
+                    return;
+                // restore the layout captured when the file was closed
+                PVisitRecord record = mVisitHistoryManager->findFile(filename);
+                if (record) {
+                    editor->setWordWrap(record->wordWrap);
+                    editor->setCaretPos(editor->ensureCharPosValid(
+                                            QSynedit::CharPos{record->caretX, record->caretY}));
+                    editor->setTopLineSegment(record->topLine, record->topSegment);
+                    editor->setLeftPos(record->left);
+                }
             });
             mMenuRecentFiles->addAction(action);
         }
         mMenuRecentFiles->addSeparator();
         //menu takes the ownership
         QAction *action = new QAction(tr("Clear History"),mMenuRecentFiles);
-        connect(action, &QAction::triggered, [this](bool){
+        connect(action, &QAction::triggered, this, [this](bool){
             mVisitHistoryManager->clearFiles();
         });
         mMenuRecentFiles->addAction(action);
@@ -1623,7 +1762,7 @@ void MainWindow::rebuildOpenedFileHisotryMenu()
             QString filename = record->filename;
             //menu takes the ownership
             QAction* action = new QAction(filename,mMenuRecentProjects);
-            connect(action, &QAction::triggered, [filename,this](bool){
+            connect(action, &QAction::triggered, this, [filename,this](bool){
                 openProject(filename);
             });
             mMenuRecentProjects->addAction(action);
@@ -1631,7 +1770,7 @@ void MainWindow::rebuildOpenedFileHisotryMenu()
         mMenuRecentProjects->addSeparator();
         //menu takes the ownership
         QAction *action = new QAction(tr("Clear History"),mMenuRecentProjects);
-        connect(action, &QAction::triggered, [this](bool){
+        connect(action, &QAction::triggered, this, [this](bool){
             mVisitHistoryManager->clearProjects();
         });
         mMenuRecentProjects->addAction(action);
@@ -1655,11 +1794,6 @@ void MainWindow::updateClassBrowserForEditor(Editor *editor)
              && (mClassBrowserModel->parser() == editor->parser()))
                 return;
 
-        if (mClassBrowserModel->parser() == editor->parser() && mClassBrowserModel->classBrowserType()==ProjectClassBrowserType::WholeProject) {
-            mClassBrowserModel->setCurrentFile(editor->filename());
-            return;
-        }
-
         if (editor->inProject() && !mProject) {
             //project is in creation
             mClassBrowserModel->setCurrentFile(editor->filename());
@@ -1668,11 +1802,6 @@ void MainWindow::updateClassBrowserForEditor(Editor *editor)
 
         mClassBrowserModel->beginUpdate();
         mClassBrowserModel->setParser(editor->parser());
-        if (editor->inProject()) {
-            mClassBrowserModel->setClassBrowserType(mProject->options().classBrowserType);
-        } else {
-            mClassBrowserModel->setClassBrowserType(ProjectClassBrowserType::CurrentFile);
-        }
         mClassBrowserModel->setCurrentFile(editor->filename());
         mClassBrowserModel->endUpdate();
     } else if (mProject) {
@@ -1685,7 +1814,6 @@ void MainWindow::updateClassBrowserForEditor(Editor *editor)
 
         mClassBrowserModel->beginUpdate();
         mClassBrowserModel->setParser(mProject->cppParser());
-        mClassBrowserModel->setClassBrowserType(mProject->options().classBrowserType);
         mClassBrowserModel->setCurrentFile("");
         mClassBrowserModel->endUpdate();
     } else {
@@ -1699,14 +1827,7 @@ void MainWindow::updateClassBrowserForEditor(Editor *editor)
 
 void MainWindow::resetAutoSaveTimer()
 {
-    if (pSettings->editor().enableAutoSave()) {
-        mAutoSaveTimer.stop();
-        //minute to milliseconds
-        mAutoSaveTimer.start(pSettings->editor().autoSaveInterval()*60*1000);
-        onAutoSaveTimeout();
-    } else {
-        mAutoSaveTimer.stop();
-    }
+    mEditorManager->resetAutoSaveTimer();
 }
 
 void MainWindow::updateShortcuts()
@@ -1732,32 +1853,32 @@ void MainWindow::updateStatusbarForLineCol(const Editor* e)
     } else {
         QString msg;
         if (pSettings->editor().forceFixedFontWidth()){
-            int col = e->charToGlyphLeft(e->caretY(),e->caretX())/e->charWidth()+1;
+            int col = e->charToGlyphLeft(e->caretLine(),e->caretCh())/e->charWidth()+1;
             if (e->selAvail()) {
                 msg = tr("Line: %1/%2 Col: %3 Sel: %4")
-                        .arg(e->caretY()+1)
+                        .arg(e->caretLine()+1)
                         .arg(e->lineCount())
                         .arg(col)
                         .arg(e->selCount());
             } else {
                 msg = tr("Line: %1/%2 Col: %3")
-                        .arg(e->caretY()+1)
+                        .arg(e->caretLine()+1)
                         .arg(e->lineCount())
                         .arg(col);
             }
         } else {
             if (e->selAvail()) {
                 msg = tr("Line: %1/%2 Char: %3/%4 Sel: %5")
-                        .arg(e->caretY()+1)
+                        .arg(e->caretLine()+1)
                         .arg(e->lineCount())
-                        .arg(e->caretX()+1)
+                        .arg(e->caretCh()+1)
                         .arg(e->lineText().length())
                         .arg(e->selCount());
             } else {
                 msg = tr("Line: %1/%2 Char: %3/%4")
-                        .arg(e->caretY()+1)
+                        .arg(e->caretLine()+1)
                         .arg(e->lineCount())
-                        .arg(e->caretX()+1)
+                        .arg(e->caretCh()+1)
                         .arg(e->lineText().length());
             }
         }
@@ -1850,7 +1971,12 @@ Editor* MainWindow::openFile(QString filename, bool activate, FileType fileType,
         if (fileType != FileType::None)
             editor->setFileType(fileType);
         if (activate) {
+            Editor *currentEditor = mEditorManager->getEditor();
+            bool currentFileChanged = !currentEditor
+                    || currentEditor->filename().compare(editor->filename(), PATH_SENSITIVITY) != 0;
             mEditorManager->activeEditor(editor,true);
+            if (currentFileChanged && !openingFiles() && !openingProject())
+                editor->reparse();
         }
         return editor;
     }
@@ -1876,11 +2002,12 @@ Editor* MainWindow::openFile(QString filename, bool activate, FileType fileType,
             encoding=mProject->options().encoding;
         editor = mEditorManager->newEditor(filename,encoding,
                                         fileType, contextFile,
-                                        inProject, false, nullptr);
+                                        false, nullptr);
 
         if (activate) {
             mEditorManager->activeEditor(editor,true);
-            editor->reparseIfNeeded();
+            if (!openingFiles() && !openingProject())
+                editor->reparse();
         } else {
             updateEditorActions();
         }
@@ -1957,7 +2084,7 @@ void MainWindow::openProject(QString filename, bool openFiles)
     //parse the project
     //  UpdateClassBrowsing;
 
-    scanActiveProject(true);
+    reparseActiveProject();
 
     mBookmarkModel->setIsForProject(true);
     mBookmarkModel->loadProjectBookmarks(
@@ -2012,15 +2139,15 @@ void MainWindow::changeOptions(const QString &widgetName, const QString &groupNa
     }
 
     if (mProject) {
-        scanActiveProject(true);
+        reparseActiveProject();
     }
     reparseNonProjectEditors();
 
 //    Editor *e = mEditorList->getEditor();
 //    if (mProject && !e) {
-//        scanActiveProject(true);
+//        reparseActiveProject();
 //    } else if (mProject && e && e->inProject()) {
-//        scanActiveProject(true);
+//        reparseActiveProject();
 //    } else if (e) {
 //        reparseNonProjectEditors();
 //    }
@@ -2225,7 +2352,6 @@ void MainWindow::updateActionIcons()
     //classbrowser
     mClassBrowser_Sort_By_Name->setIcon(mIconsManager->getIcon(IconsManager::ACTION_EDIT_SORT_BY_NAME));
     mClassBrowser_Sort_By_Type->setIcon(mIconsManager->getIcon(IconsManager::ACTION_EDIT_SORT_BY_TYPE));
-    mClassBrowser_Show_Inherited->setIcon(mIconsManager->getIcon(IconsManager::ACTION_EDIT_SHOW_INHERITED));
 
     //debug console
     mDebugConsole_Copy->setIcon(mIconsManager->getIcon(IconsManager::ACTION_EDIT_COPY));
@@ -2339,18 +2465,21 @@ void MainWindow::checkSyntaxInBack(Editor *e)
 
     mCheckSyntaxInBack=true;
     clearIssues();
+    Editor *targetEditor = e->syntaxCheckTargetEditor();
     CompileTarget target =getCompileTarget();
     if (target ==CompileTarget::Project) {
         int index = mProject->options().compilerSet;
         PCompilerSet set = pSettings->compilerSets().getSet(index);
         if (!set || !CompilerInfoManager::supportSyntaxCheck(set->compilerType()))
             return;
-        mCompilerManager->checkSyntax(e->filename(), e->fileEncoding(), e->text(), mProject);
+        mCompilerManager->checkSyntax(targetEditor->filename(), targetEditor->fileEncoding(),
+                                      targetEditor->text(), mProject);
     } else {
         PCompilerSet set = pSettings->compilerSets().defaultSet();
         if (!set || !CompilerInfoManager::supportSyntaxCheck(set->compilerType()))
             return;
-        mCompilerManager->checkSyntax(e->filename(),e->fileEncoding(),e->text(), nullptr);
+        mCompilerManager->checkSyntax(targetEditor->filename(), targetEditor->fileEncoding(),
+                                      targetEditor->text(), nullptr);
     }
 }
 
@@ -2449,9 +2578,9 @@ bool MainWindow::compile(bool rebuild, CppCompileType compileType)
                 }
                 if (!mCompileSuccessionTask->isExecutable) {
                     QString targetFileName = QFileInfo(mCompileSuccessionTask->execName).absoluteFilePath();
-                    Editor *editor = mEditorManager->getOpenedEditor(targetFileName);
-                    if (editor) {
-                        mEditorManager->closeEditor(editor,false,true);
+                    Editor *targetEditor = mEditorManager->getOpenedEditor(targetFileName);
+                    if (targetEditor) {
+                        mEditorManager->closeEditor(targetEditor,false,true);
                     }
                 }
             }
@@ -2776,11 +2905,11 @@ void MainWindow::debug()
                 }
 
                 // Did we compiled?
-                PCompilerSet compilerSet =pSettings->compilerSets().defaultSet();
+                PCompilerSet defaultCompilerSet =pSettings->compilerSets().defaultSet();
                 bool isExecutable;
-                if (compilerSet) {
-                    filePath = compilerSet->getOutputFilename(e->filename());
-                    isExecutable = compilerSet->isOutputExecutable();
+                if (defaultCompilerSet) {
+                    filePath = defaultCompilerSet->getOutputFilename(e->filename());
+                    isExecutable = defaultCompilerSet->isOutputExecutable();
                 } else {
                     filePath = changeFileExt(e->filename(), DEFAULT_EXECUTABLE_SUFFIX);
                     isExecutable = true;
@@ -2841,6 +2970,80 @@ void MainWindow::showSearchPanel(bool showReplace)
     stretchMessagesPanel(true);
     showSearchReplacePanel(showReplace);
     ui->tabMessages->setCurrentWidget(ui->tabSearch);
+}
+
+PSearchResults MainWindow::addSymbolReferenceResults(
+        const SymbolReferenceResults &references)
+{
+    SearchFileScope scope = references.scope == SymbolReferenceScope::WholeProject
+            ? SearchFileScope::wholeProject : SearchFileScope::currentFile;
+    PSearchResults results = mSearchResultModel->addSearchResults(
+                references.symbol, references.scopeFullName, scope);
+    for (const SymbolReferenceFile &file : references.files) {
+        PSearchResultTreeItem parentItem = std::make_shared<SearchResultTreeItem>();
+        parentItem->filename = file.fileName;
+        parentItem->parent = nullptr;
+        parentItem->selected = true;
+        for (const SymbolReference &reference : file.references) {
+            PSearchResultTreeItem item = std::make_shared<SearchResultTreeItem>();
+            item->filename = file.fileName;
+            item->line = reference.line;
+            item->start = reference.ch;
+            item->len = reference.length;
+            item->parent = parentItem.get();
+            item->text = reference.lineText;
+            item->text.replace('\t', ' ');
+            item->matchedText = reference.lineText.mid(
+                        reference.ch, reference.length);
+            item->selected = true;
+            parentItem->results.append(item);
+        }
+        mSearchResultModel->addResultToSearchResults(results, parentItem);
+    }
+    return results;
+}
+
+void MainWindow::clearRenamePreview()
+{
+    mPendingRenameReferences.reset();
+    mPendingRenameResults.reset();
+    mPendingRenameEditor.clear();
+    mPendingRenameWord.clear();
+}
+
+void MainWindow::showRenameError(RenameResult result)
+{
+    QString message;
+    switch (result) {
+    case RenameResult::InvalidInput:
+        message = tr("Invalid symbol name.");
+        break;
+    case RenameResult::ParserUnavailable:
+        message = tr("Parser is not available.");
+        break;
+    case RenameResult::SymbolNotFound:
+        message = tr("Symbol not found.");
+        break;
+    case RenameResult::OutsideAllowedScope:
+        message = tr("Can't rename symbols outside the current file or project.");
+        break;
+    case RenameResult::NameConflict:
+        message = tr("New symbol already exists!");
+        break;
+    case RenameResult::NotInScope:
+        message = tr("Can't rename symbols outside functions.");
+        break;
+    case RenameResult::ContentChanged:
+        message = tr("Contents has changed since last search!");
+        break;
+    case RenameResult::FileAccess:
+        message = tr("Can't open or save a file for rename.");
+        break;
+    case RenameResult::Success:
+    case RenameResult::NoSelection:
+        return;
+    }
+    QMessageBox::critical(this, tr("Rename Symbol Error"), message);
 }
 
 void MainWindow::showCPUInfoDialog()
@@ -2909,50 +3112,6 @@ void MainWindow::prepareDebugger()
 
     // Reset watch vars
     //    mDebugger->deleteWatchVars(false);
-}
-
-void MainWindow::doAutoSave(Editor *e)
-{
-    if (!e || !e->canAutoSave())
-        return;
-    QString filename = e->filename();
-    try {
-        QFileInfo fileInfo(filename);
-        QDir parent = fileInfo.absoluteDir();
-        QString baseName = fileInfo.completeBaseName();
-        QString suffix = fileInfo.suffix();
-        switch(pSettings->editor().autoSaveStrategy()) {
-        case assOverwrite:
-            e->save();
-            return;
-        case assAppendUnixTimestamp:
-            filename = parent.filePath(
-                        QString("%1.%2.%3")
-                        .arg(baseName)
-                        .arg(QDateTime::currentSecsSinceEpoch())
-                        .arg(suffix));
-            break;
-        case assAppendFormatedTimeStamp: {
-            QDateTime time = QDateTime::currentDateTime();
-            filename = parent.filePath(
-                        QString("%1.%2.%3")
-                        .arg(baseName,
-                             time.toString("yyyy.MM.dd.hh.mm.ss"),
-                             suffix));
-        }
-        }
-        if (e->isNew()) {
-            e->saveAs();
-        } else {
-            e->saveFile(filename);
-            e->setCanAutoSave(false);
-        }
-    } catch (FileError& error) {
-        QMessageBox::critical(e,
-                              tr("Auto Save Error"),
-                              tr("Auto save \"%1\" to \"%2\" failed:%3")
-                              .arg(e->filename(), filename, error.reason()));
-    }
 }
 
 void MainWindow::createCustomActions()
@@ -3235,46 +3394,25 @@ void MainWindow::createCustomActions()
                 tr("Sort alphabetically"),
                 ui->tabStructure);
     mClassBrowser_Sort_By_Name->setCheckable(true);
-    mClassBrowser_Show_Inherited = createAction(
-                tr("Show inherited members"),
-                ui->tabStructure);
-    mClassBrowser_Show_Inherited->setCheckable(true);
     mClassBrowser_goto_declaration = createAction(
                 tr("Goto declaration"),
                 ui->tabStructure);
     mClassBrowser_goto_definition = createAction(
                 tr("Goto definition"),
                 ui->tabStructure);
-    mClassBrowser_Show_CurrentFile = createAction(
-                tr("In current file"),
-                ui->tabStructure);
-    mClassBrowser_Show_CurrentFile->setCheckable(true);
-    mClassBrowser_Show_WholeProject = createAction(
-                tr("In current project"),
-                ui->tabStructure);
-    mClassBrowser_Show_WholeProject->setCheckable(true);
 
     mClassBrowser_Sort_By_Name->setChecked(pSettings->ui().classBrowserSortAlpha());
     mClassBrowser_Sort_By_Type->setChecked(pSettings->ui().classBrowserSortType());
-    mClassBrowser_Show_Inherited->setChecked(pSettings->ui().classBrowserShowInherited());
     connect(mClassBrowser_Sort_By_Name, &QAction::toggled,
             this, &MainWindow::onClassBrowserSortByName);
     connect(mClassBrowser_Sort_By_Type, &QAction::toggled,
             this, &MainWindow::onClassBrowserSortByType);
-    connect(mClassBrowser_Show_Inherited, &QAction::toggled,
-            this, &MainWindow::onClassBrowserShowInherited);
 
     connect(mClassBrowser_goto_definition,&QAction::triggered,
             this, &MainWindow::onClassBrowserGotoDefinition);
 
     connect(mClassBrowser_goto_declaration,&QAction::triggered,
             this, &MainWindow::onClassBrowserGotoDeclaration);
-
-    connect(mClassBrowser_Show_CurrentFile,&QAction::triggered,
-            this, &MainWindow::onClassBrowserChangeScope);
-
-    connect(mClassBrowser_Show_WholeProject,&QAction::triggered,
-            this, &MainWindow::onClassBrowserChangeScope);
 
 
     //Files view
@@ -3397,14 +3535,6 @@ void MainWindow::initToolButtons()
         toolButton->setIconSize(iconSize);
         toolButton->setDefaultAction(mClassBrowser_Sort_By_Name);
         hlayout->addWidget(toolButton);
-        QFrame * vLine = new QFrame();
-        vLine->setFrameShape(QFrame::VLine);
-        vLine->setFrameShadow(QFrame::Sunken);
-        hlayout->addWidget(vLine);
-        toolButton = new QToolButton;
-        toolButton->setIconSize(iconSize);
-        toolButton->setDefaultAction(mClassBrowser_Show_Inherited);
-        hlayout->addWidget(toolButton);
         hlayout->addStretch();
     }
 
@@ -3465,23 +3595,17 @@ QAction *MainWindow::createGlobalAction(const QString &text, const QString &obje
     return action;
 }
 
-void MainWindow::scanActiveProject(bool parse)
+void MainWindow::reparseActiveProject()
 {
     if (!mProject)
         return;
     if (!pSettings->codeCompletion().enabled())
         return;
-    if (!mProject->cppParser()->enabled())
-        return;
 
-    //UpdateClassBrowsing;
-    if (parse) {
-        resetCppParser(mProject->cppParser(), mProject->options().compilerSet);
-        mProject->resetParserProjectFiles();
-        CppParser::parseFileListNonBlocking(mProject->cppParser());
-    } else {
-        mProject->resetParserProjectFiles();
-    };
+    mProject->reconfigureParser();
+    Editor *editor = mEditorManager->getEditor();
+    if (editor && editor->inProject())
+        editor->reparse();
 }
 
 void MainWindow::onBookmarkContextMenu(const QPoint &pos)
@@ -3526,10 +3650,12 @@ bool MainWindow::saveLastOpens()
       fileObj["filename"] = editor->filename();
       fileObj["onLeft"] = (mEditorManager->findPageControlForEditor(editor) != mEditorManager->rightPageWidget());
       fileObj["focused"] = editor->hasFocus();
-      fileObj["caretX"] = editor->caretX();
-      fileObj["caretY"] = editor->caretY();
-      fileObj["top"] = editor->topPos();
+      fileObj["caretX"] = editor->caretCh();
+      fileObj["caretY"] = editor->caretLine();
+      fileObj["topLine"] = editor->topLine();
+      fileObj["topSegment"] = editor->topSegment();
       fileObj["left"] = editor->leftPos();
+      fileObj["wordWrap"] = editor->wordWrap();
       fileObj["fileType"] =  fileTypeToName(editor->fileType());
       fileObj["encodingOption"] = QLatin1String(editor->editorEncoding());
       fileObj["contextFile"] = editor->contextFile();
@@ -3635,7 +3761,7 @@ void MainWindow::loadLastOpens()
         }
         if (inProject && encoding==ENCODING_PROJECT)
             encoding=mProject->options().encoding;
-        Editor * editor = mEditorManager->newEditor(editorFilename, encoding, fileType, contextFile, inProject,false,page);
+        Editor * editor = mEditorManager->newEditor(editorFilename, encoding, fileType, contextFile, false,page);
         if (inProject && editor) {
             mProject->loadUnitLayout(editor);
         }
@@ -3649,9 +3775,12 @@ void MainWindow::loadLastOpens()
             editor->setReadOnly(isReadOnly);
         }
         pos = editor->ensureCharPosValid(pos);
-        editor->setCaretXY(pos);
-        editor->setTopPos(
-                    fileObj["top"].toInt(1)
+        editor->setCaretPos(pos);
+        if (fileObj.contains("wordWrap"))
+            editor->setWordWrap(fileObj["wordWrap"].toBool());
+        editor->setTopLineSegment(
+                    fileObj["topLine"].toInt(0),
+                    fileObj["topSegment"].toInt(0)
                     );
         editor->setLeftPos(
                     fileObj["left"].toInt(1)
@@ -3665,21 +3794,25 @@ void MainWindow::loadLastOpens()
         mEditorManager->updateEditorBookmarks();
         mEditorManager->updateEditorBreakpoints();
     }
+    // Restore the active tab before selecting the visible editors to parse.
+    // Focus events may arrive after startup, so bind Structure here.
+    if (!focusedEditor)
+        focusedEditor = mEditorManager->getEditor();
+    if (focusedEditor) {
+        mEditorManager->activeEditor(focusedEditor, true);
+        updateClassBrowserForEditor(focusedEditor);
+    }
     Editor *e = mEditorManager->getEditor(-1, mEditorManager->leftPageWidget());
     if (e)
-        e->reparseIfNeeded();
+        e->reparse();
     e = mEditorManager->getEditor(-1, mEditorManager->rightPageWidget());
     if (e)
-        e->reparseIfNeeded();
-    if (!focusedEditor) {
-        focusedEditor = mEditorManager->getEditor();
-    }
+        e->reparse();
     if (focusedEditor) {
-        updateEditorActions();
-        updateForEncodingInfo(mEditorManager->getEditor());
+        updateEditorActions(focusedEditor);
+        updateForEncodingInfo(focusedEditor);
         focusedEditor->checkSyntaxInBack();
         focusedEditor->reparseTodo();
-        mEditorManager->activeEditor(focusedEditor,true);
     }
 }
 
@@ -3702,7 +3835,7 @@ void MainWindow::updateTools()
         QList<QAction*> actions;
         foreach (const PToolItem& item, mToolsManager->tools()) {
             QAction* action = createGlobalAction(item->title,"tool-"+item->id, tr("Tools"));
-            connect(action, &QAction::triggered,
+            connect(action, &QAction::triggered, this,
                     [item,this] (){
                 executeTool(item);
             });
@@ -3738,7 +3871,7 @@ void MainWindow::newEditor(const QString& suffix)
         Editor * editor=mEditorManager->newEditor(filename,
                                                pSettings->editor().defaultEncoding(),
                                                FileType::None, QString(),
-                                               false,true);
+                                               true);
         mEditorManager->activeEditor(editor,true);
         //updateForEncodingInfo();
     }  catch (FileError e) {
@@ -3841,7 +3974,7 @@ void MainWindow::buildEncodingMenu()
         menuLang->setTitle(langName);
         menuCharsets->addMenu(menuLang);
         //QList<PCharsetInfo> charInfos = pCharsetInfoManager->findCharsetsByLanguageName(langName);
-        connect(menuLang,&QMenu::aboutToShow,
+        connect(menuLang,&QMenu::aboutToShow, this,
                 [langName,menuLang,this]() {
             menuLang->clear();
             Editor* editor = mEditorManager->getEditor();
@@ -3851,13 +3984,13 @@ void MainWindow::buildEncodingMenu()
                 action->setCheckable(true);
                 if (editor)
                     action->setChecked(info->name == editor->editorEncoding());
-                connect(action, &QAction::triggered,
+                connect(action, &QAction::triggered, this,
                         [info,this](){
-                    Editor * editor = mEditorManager->getEditor();
-                    if (editor == nullptr)
+                    Editor * activeEditor = mEditorManager->getEditor();
+                    if (activeEditor == nullptr)
                         return;
                     try {
-                        setEditorEncoding(editor, info->name);
+                        setEditorEncoding(activeEditor, info->name);
                     } catch(FileError e) {
                         QMessageBox::critical(this,tr("Error"),e.reason());
                     }
@@ -3885,7 +4018,7 @@ void MainWindow::buildEncodingMenu()
     foreach(const PCharsetInfo& charset, charsetsForLocale) {
         QAction * action = new QAction(
                     tr("Convert to %1").arg(QString(charset->name)));
-        connect(action, &QAction::triggered,
+        connect(action, &QAction::triggered, this,
                 [charset,this](){
             Editor * editor = mEditorManager->getEditor();
             if (editor == nullptr)
@@ -3973,47 +4106,17 @@ void MainWindow::openShell(const QString &folder, const QString &shellCommand, c
     process.startDetached();
 }
 
-void MainWindow::onAutoSaveTimeout()
+void MainWindow::onAutoSaveFinished(int count)
 {
-    if (mQuitting)
-        return;
-    if (!pSettings->editor().enableAutoSave())
-        return;
-    mAutoSaveTimer.stop();
-    {
-        auto action=finally([this]{
-            mAutoSaveTimer.start(pSettings->editor().autoSaveInterval()*60*1000);
-        });
-        int updateCount = 0;
-        switch (pSettings->editor().autoSaveTarget()) {
-        case astCurrentFile: {
-            Editor *e = mEditorManager->getEditor();
-            doAutoSave(e);
-            updateCount++;
-        }
-            break;
-        case astAllOpennedFiles:
-            for (int i=0;i<mEditorManager->pageCount();i++) {
-                Editor *e = (*mEditorManager)[i];
-                doAutoSave(e);
-                updateCount++;
-            }
-            break;
-        case astAllProjectFiles:
-            if (!mProject)
-                return;
-            for (int i=0;i<mEditorManager->pageCount();i++) {
-                Editor *e = (*mEditorManager)[i];
-                if (!e->inProject())
-                    return;
-                doAutoSave(e);
-                updateCount++;
-            }
-            //todo: auto save project files
-            break;
-        }
-        updateStatusbarMessage(tr("%1 files autosaved").arg(updateCount));
-    }
+    updateStatusbarMessage(tr("%1 files autosaved").arg(count));
+}
+
+void MainWindow::onAutoSaveError(Editor *editor, const QString &filename, const QString &reason)
+{
+    QMessageBox::critical(editor,
+                          tr("Auto Save Error"),
+                          tr("Auto save \"%1\" to \"%2\" failed:%3")
+                          .arg(editor->filename(), filename, reason));
 }
 
 void MainWindow::onWatchViewContextMenu(const QPoint &pos)
@@ -4214,18 +4317,6 @@ void MainWindow::onClassBrowserContextMenu(const QPoint &pos)
     menu.addSeparator();
     menu.addAction(mClassBrowser_Sort_By_Name);
     menu.addAction(mClassBrowser_Sort_By_Type);
-    menu.addAction(mClassBrowser_Show_Inherited);
-    Editor * editor = mEditorManager->getEditor();
-    if ((editor &&editor->inProject()) || mProject) {
-        menu.addSeparator();
-        menu.addAction(mClassBrowser_Show_CurrentFile);
-        menu.addAction(mClassBrowser_Show_WholeProject);
-
-        if (mProject) {
-            mClassBrowser_Show_CurrentFile->setChecked(mProject->options().classBrowserType==ProjectClassBrowserType::CurrentFile);
-            mClassBrowser_Show_WholeProject->setChecked(mProject->options().classBrowserType==ProjectClassBrowserType::WholeProject);
-        }
-    }
 
     menu.exec(ui->projectView->mapToGlobal(pos));
 }
@@ -4386,7 +4477,7 @@ void MainWindow::onLstProblemSetContextMenu(const QPoint &pos)
             action->setActionGroup(actionGroup);
             menuSetAnswer->addAction(action);
         }
-        connect(actionGroup, &QActionGroup::triggered,
+        connect(actionGroup, &QActionGroup::triggered, this,
                 [problem,this](QAction* action) {
             if (action->text().compare(problem->answerProgram(), PATH_SENSITIVITY)
                     !=0)
@@ -4398,7 +4489,7 @@ void MainWindow::onLstProblemSetContextMenu(const QPoint &pos)
             }
         });
         QAction * action = new QAction(tr("select other file..."),menuSetAnswer);
-        connect(action, &QAction::triggered,
+        connect(action, &QAction::triggered, this,
                 [problem,this](){
             QString filename = QFileDialog::getOpenFileName(
                         this,
@@ -4670,7 +4761,7 @@ void MainWindow::onShowInsertCodeSnippetMenu()
                 mMenuInsertCodeSnippet->addSeparator();
         }
         QAction * action = mMenuInsertCodeSnippet->addAction(snippet->caption);
-        connect(action, &QAction::triggered,
+        connect(action, &QAction::triggered, this,
                 [snippet,this](){
             Editor * editor = mEditorManager->getEditor();
             if (editor) {
@@ -5013,12 +5104,14 @@ void MainWindow::onClassBrowserGotoDeclaration()
     if (!statement) {
         return;
     }
-    QString filename = statement->fileName;
-    int line = statement->line;
-    Editor* e=openFile(filename);
-    if (e) {
-        mEditorManager->activeEditorAndSetCaret(e,QSynedit::CharPos{0,line});
-    }
+    QString currentFile;
+    if (Editor *editor = mEditorManager->getEditor())
+        currentFile = editor->filename();
+    StatementOccurrence declaration = statementDeclarationForNavigation(statement, currentFile);
+    if (!declaration.range.start.isValid())
+        return;
+    openFileWithContext(declaration.fileName, FileType::None, QString(),
+                        QSynedit::CharPos{declaration.range.start.ch, declaration.range.start.line});
 }
 
 void MainWindow::onClassBrowserGotoDefinition()
@@ -5033,19 +5126,11 @@ void MainWindow::onClassBrowserGotoDefinition()
     if (!statement) {
         return;
     }
-    QString filename = statement->definitionFileName;
-    int line = statement->definitionLine;
-    Editor* e=openFile(filename);
-    if (e) {
-        mEditorManager->activeEditorAndSetCaret(e,QSynedit::CharPos{0,line});
-    }
-}
-
-void MainWindow::onClassBrowserShowInherited()
-{
-    pSettings->ui().setClassBrowserShowInherited(mClassBrowser_Show_Inherited->isChecked());
-    pSettings->ui().save();
-    mClassBrowserModel->fillStatements();
+    StatementOccurrence definition = statementDefinitionForNavigation(statement);
+    if (!definition.range.start.isValid())
+        return;
+    openFileWithContext(definition.fileName, FileType::None, QString(),
+                        QSynedit::CharPos{definition.range.start.ch, definition.range.start.line});
 }
 
 void MainWindow::onClassBrowserSortByType()
@@ -5062,25 +5147,6 @@ void MainWindow::onClassBrowserSortByName()
     mClassBrowserModel->fillStatements();
 }
 
-void MainWindow::onClassBrowserChangeScope()
-{
-    if (!mProject)
-        return;
-    ProjectClassBrowserType classBrowserType;
-    if (mProject->options().classBrowserType==ProjectClassBrowserType::CurrentFile) {
-        classBrowserType=ProjectClassBrowserType::WholeProject;
-    } else {
-        classBrowserType=ProjectClassBrowserType::CurrentFile;
-    }
-    mProject->options().classBrowserType=classBrowserType;
-    mProject->saveOptions();
-    Editor* editor = mEditorManager->getEditor();
-    if ((!editor || editor->inProject())  &&
-            mClassBrowserModel->classBrowserType()!=classBrowserType) {
-        mClassBrowserModel->setClassBrowserType(classBrowserType);
-    }
-}
-
 void MainWindow::onClassBrowserRefreshStart()
 {
     mClassBrowserCurrentStatement="";
@@ -5094,9 +5160,7 @@ void MainWindow::onClassBrowserRefreshStart()
     if (!statement) {
         return;
     }
-    mClassBrowserCurrentStatement=QString("%1+%2+%3")
-            .arg(statement->fullName, statement->noNameArgs)
-            .arg((int)statement->kind);
+    mClassBrowserCurrentStatement =  mClassBrowserModel->generateStatementKey(statement);
 }
 
 void MainWindow::onClassBrowserRefreshEnd()
@@ -5177,10 +5241,10 @@ void MainWindow::onProjectAddFolder()
                           QLineEdit::Normal, s,
                           &ok).trimmed();
     if (ok && !s.isEmpty()) {
-        PProjectModelNode node = mProject->addFolder(folderNode,s);
+        PProjectModelNode newFolderNode = mProject->addFolder(folderNode,s);
 
         mProject->saveAll();
-        setProjectViewCurrentNode(node);
+        setProjectViewCurrentNode(newFolderNode);
         updateProjectView();
     }
 }
@@ -5292,6 +5356,10 @@ void MainWindow::onEditorContextMenu(const QPoint& pos)
             menu.addAction(ui->actionGoto_Declaration);
             menu.addAction(ui->actionGoto_Definition);
             menu.addAction(ui->actionFind_references);
+            menu.addAction(ui->actionLocate_in_Class_Browser);
+            ui->actionLocate_in_Class_Browser->setEnabled(
+                        classBrowserIndexForCurrentSymbol(
+                            editor, mClassBrowserModel).isValid());
             menu.addSeparator();
         }
 
@@ -5320,6 +5388,8 @@ void MainWindow::onEditorContextMenu(const QPoint& pos)
         menu.addAction(ui->actionModify_Bookmark_Description);
         menu.addSeparator();
         menu.addAction(ui->actionGo_to_Line);
+        menu.addSeparator();
+        menu.addAction(ui->actionSplit_View);
         menu.addSeparator();
         menu.addAction(ui->actionFile_Properties);
     } else {
@@ -5380,6 +5450,7 @@ void MainWindow::onEditorTabContextMenu(QTabWidget* tabWidget, const QPoint &pos
     menu.addAction(ui->actionOpen_Terminal);
     menu.addAction(ui->actionLocate_in_Files_View);
     menu.addSeparator();
+    menu.addAction(ui->actionSplit_View);
     menu.addAction(ui->actionMove_To_Other_View);
     menu.addSeparator();
     menu.addAction(ui->actionFile_Properties);
@@ -5650,13 +5721,14 @@ void MainWindow::onFileChanged(const QString &path)
                                       QMessageBox::Yes|QMessageBox::No,
                                       QMessageBox::No) == QMessageBox::Yes) {
                 try {
-                    int top = e->topPos();
-                    QSynedit::CharPos caretPos = e->caretXY();
+                    int topLine = e->topLine();
+                    int topSegment = e->topSegment();
+                    QSynedit::CharPos caretPos = e->caretPos();
                     e->loadFile();
                     mEditorManager->activeEditorAndSetCaret(e, QSynedit::CharPos{0,caretPos.line});
-                    e->setTopPos(top);
-                } catch(FileError e) {
-                    QMessageBox::critical(this,tr("Error"),e.reason());
+                    e->setTopLineSegment(topLine, topSegment);
+                } catch(FileError err) {
+                    QMessageBox::critical(this,tr("Error"),err.reason());
                 }
             } else {
                 e->setModified(true);
@@ -5835,6 +5907,13 @@ void MainWindow::closeEvent(QCloseEvent *event) {
     //Don't save config twice ( lastopen info will get lost )
     if (!mQuitting) {
         mQuitting = true;
+        if (!mEditorManager->saveAllForClose(false)) {
+            mClosingAll = false;
+            mQuitting = false;
+            event->ignore();
+            return;
+        }
+        CppParser::prepareForApplicationExit();
         if (!mShouldRemoveAllSettings) {
             if (mCPUDialog)
                 mCPUDialog->close();
@@ -5868,6 +5947,10 @@ void MainWindow::closeEvent(QCloseEvent *event) {
             settings.setShrinkExplorerTabs(ui->tabExplorer->isShrinked());
             settings.setShrinkMessagesTabs(ui->tabMessages->isShrinked());
             settings.save();
+
+            // editor settings can change at runtime outside the options
+            // dialog (e.g. per-editor defaults), persist them on exit too
+            pSettings->editor().save();
 
             if (pSettings->sync()!=QSettings::NoError) {
                 QMessageBox::warning(nullptr,
@@ -6078,14 +6161,24 @@ void MainWindow::onCompilerSetChanged(int index)
         }
         mProject->setCompilerSet(index);
         mProject->saveOptions();
-        scanActiveProject(true);
+        QTimer::singleShot(0, this, [this, index] {
+            if (mCompilerSet->currentIndex() != index)
+                return;
+            pSettings->compilerSets().refreshSet(index);
+            reparseActiveProject();
+        });
         return;
     }
 
     pSettings->compilerSets().setDefaultIndex(index);
     pSettings->compilerSets().saveDefaultIndex();
+    QTimer::singleShot(0, this, [this, index] {
+        if (mCompilerSet->currentIndex() != index)
+            return;
+        pSettings->compilerSets().refreshSet(index);
+        reparseNonProjectEditors();
+    });
 
-    reparseNonProjectEditors();
     validateCompilerSet(index);
 }
 
@@ -6120,6 +6213,10 @@ void MainWindow::onCompileIssue(PCompileIssue issue)
             if (col < 0)
                 col = e->lineText(line).length();
             e->addSyntaxIssues(line,col,issue->endColumn,issue->type,issue->description);
+            // split views share the document, so the issue markers must
+            // show up in both
+            if (Editor *peer = mEditorManager->peerOf(e))
+                peer->addSyntaxIssues(line,col,issue->endColumn,issue->type,issue->description);
         }
     }
 }
@@ -6239,11 +6336,11 @@ void MainWindow::onCompileFinished(QString filename, bool isCheckSyntax)
                     if (e && editor) {
                         editor->setReadOnly(true);
                         updateEditorActions(editor);
-                        int line = e->caretY();
+                        int line = e->caretLine();
                         int startLine = 0;
                         QString s = "# "+e->filename()+":";
-                        for(int i=0;i<editor->lineCount();i++) {
-                            QString t=editor->lineText(i).trimmed();
+                        for(int lineIdx=0;lineIdx<editor->lineCount();lineIdx++) {
+                            QString t=editor->lineText(lineIdx).trimmed();
                             if (t.startsWith(s,PATH_SENSITIVITY)) {
                                 t=t.mid(s.length());
                                 int pos = t.indexOf(":");
@@ -6253,7 +6350,7 @@ void MainWindow::onCompileFinished(QString filename, bool isCheckSyntax)
                                     int l=numstring.toInt(&isOk);
                                     if (isOk) {
                                         if (l<=line)
-                                            startLine=i;
+                                            startLine=lineIdx;
                                         if (l>=line)
                                             break;
                                     }
@@ -6304,20 +6401,20 @@ void MainWindow::onCompileFinished(QString filename, bool isCheckSyntax)
         } else if ((mCompilerManager->compileIssueCount() > 0) && (!mCheckSyntaxInBack)) {
             bool hasError = false;
             // First try to find errors
-            for (int i=0;i<ui->tableIssues->count();i++) {
-                PCompileIssue issue = ui->tableIssues->issue(i);
+            for (int row=0;row<ui->tableIssues->count();row++) {
+                PCompileIssue issue = ui->tableIssues->issue(row);
                 if (issue->type == CompileIssueType::Error) {
-                    ui->tableIssues->selectRow(i);
+                    ui->tableIssues->selectRow(row);
                     hasError = true;
                     break;
                 }
             }
             if (!hasError) {
                 // Then try to find warnings
-                for (int i=0;i<ui->tableIssues->count();i++) {
-                    PCompileIssue issue = ui->tableIssues->issue(i);
+                for (int row=0;row<ui->tableIssues->count();row++) {
+                    PCompileIssue issue = ui->tableIssues->issue(row);
                     if (issue->type == CompileIssueType::Warning) {
-                        ui->tableIssues->selectRow(i);
+                        ui->tableIssues->selectRow(row);
                         break;
                     }
                 }
@@ -6392,9 +6489,15 @@ void MainWindow::onOJProblemCaseFinished(const QString& id, int current, int tot
     if (row>=0) {
         POJProblemCase problemCase = mOJProblemModel->getCase(row);
         ProblemCaseValidator validator;
-        problemCase->testState = validator.validate(problemCase,pSettings->executor().problemCaseValidateType())?
-                    ProblemCaseTestState::Passed:
-                    ProblemCaseTestState::Failed;
+        ProblemCaseValidationResult result = validator.validate(
+                    problemCase, pSettings->executor().problemCaseValidateType());
+        problemCase->testState = result.status == ProblemCaseValidationStatus::Passed
+                ? ProblemCaseTestState::Passed : ProblemCaseTestState::Failed;
+        problemCase->outputLineCounts = result.outputLineCounts;
+        problemCase->expectedLineCounts = result.expectedLineCounts;
+        problemCase->firstDiffLine = result.firstDiffLine;
+        if (result.status == ProblemCaseValidationStatus::Error)
+            QMessageBox::critical(this, tr("Problem Case Validation Error"), result.errorMessage);
         mOJProblemModel->update(row);
         updateProblemCaseOutput(problemCase);
     }
@@ -6484,10 +6587,10 @@ void MainWindow::on_actionCopy_triggered()
 void MainWindow::on_actionPaste_triggered()
 {
     QClipboard* clipboard = QGuiApplication::clipboard();
-    const QMimeData* data = clipboard->mimeData();
-    if (!data)
+    const QMimeData* mime = clipboard->mimeData();
+    if (!mime)
         return;
-    if (data->hasText()) {
+    if (mime->hasText()) {
         Editor * editor = mEditorManager->getEditor();
         if (editor) {
             editor->pasteFromClipboard();
@@ -6700,7 +6803,7 @@ void MainWindow::on_actionRun_To_Cursor_triggered()
         Editor *e=mEditorManager->getEditor();
         if (e!=nullptr) {
             //WatchView.Items.BeginUpdate();
-            mDebugger->runTo(e->filename(), e->caretY());
+            mDebugger->runTo(e->filename(), e->caretLine());
         }
     }
 
@@ -6846,7 +6949,7 @@ void MainWindow::on_actionFind_triggered()
     if (e->selAvail())
         mSearchDialog->find(e->selText());
     else
-        mSearchDialog->find(e->wordAtCursor());
+        mSearchDialog->find("");
 }
 
 void MainWindow::on_actionFind_in_files_triggered()
@@ -6854,15 +6957,12 @@ void MainWindow::on_actionFind_in_files_triggered()
     if (mSearchDialog)
         mSearchDialog->hide();
     prepareSearchInFilesDialog();
-    Editor *e = mEditorManager->getEditor();
-    if (e) {
-        if (e->selAvail())
-            mSearchInFilesDialog->findInFiles(e->selText());
-        else
-            mSearchInFilesDialog->findInFiles(e->wordAtCursor());
-    } else {
-        mSearchInFilesDialog->findInFiles("");
-    }
+    mSearchInFilesDialog->findInFiles("");
+}
+
+void MainWindow::on_btnFindInFiles_clicked()
+{
+    on_actionFind_in_files_triggered();
 }
 
 void MainWindow::on_actionReplace_triggered()
@@ -6877,7 +6977,7 @@ void MainWindow::on_actionReplace_triggered()
     if (e->selAvail())
         mSearchDialog->replace(e->selText());
     else
-        mSearchDialog->replace(e->wordAtCursor());
+        mSearchDialog->replace("");
 }
 
 void MainWindow::on_actionFind_Next_triggered()
@@ -6944,13 +7044,17 @@ void MainWindow::on_btnSearchAgain_clicked()
         if (results->scope()==SearchFileScope::wholeProject
                 && pMainWindow->project()==nullptr)
             return;
-        CppRefacter refactor(this);
-        Editor* editor;
-        editor = mEditorManager->getEditor();
-
+        Editor *editor = mEditorManager->getEditor();
         if (!editor)
             return;
-        refactor.findOccurence(editor, results->keyword(), results->symbolScopeFullName(), results->scope());
+        CppRefactor refactor(mProject, openedEditorContentProvider(this),
+                                     openedEditorProvider(this));
+        SymbolReferenceResults references;
+        SymbolReferenceScope scope = results->scope() == SearchFileScope::wholeProject
+                ? SymbolReferenceScope::WholeProject : SymbolReferenceScope::CurrentFile;
+        if (refactor.findOccurrences(editor, results->keyword(),
+                                     results->symbolScopeFullName(), scope, references))
+            addSymbolReferenceResults(references);
     }
     ui->searchView->expandAll();
 }
@@ -7128,7 +7232,7 @@ void MainWindow::on_actionToggle_Breakpoint_triggered()
 {
     Editor * editor = mEditorManager->getEditor();
     if (editor)
-        editor->toggleBreakpoint(editor->caretY());
+        editor->toggleBreakpoint(editor->caretLine());
 }
 
 
@@ -7151,7 +7255,7 @@ void MainWindow::on_actionBreakpoint_property_triggered()
 {
     Editor * editor = mEditorManager->getEditor();
     if (editor) {
-        int line = editor->caretY();
+        int line = editor->caretLine();
         if (editor->hasBreakpoint(line)) {
             int index;
             PBreakpoint breakpoint = mDebugger->breakpointAt(line,editor->filename(),&index,editor->inProject());
@@ -7175,7 +7279,7 @@ void MainWindow::on_actionGoto_Declaration_triggered()
 {
     Editor * editor = mEditorManager->getEditor();
     if (editor) {
-        editor->gotoDeclaration(editor->caretXY());
+        editor->gotoDeclaration(editor->caretPos());
     }
 }
 
@@ -7183,19 +7287,40 @@ void MainWindow::on_actionGoto_Definition_triggered()
 {
     Editor * editor = mEditorManager->getEditor();
     if (editor) {
-        editor->gotoDefinition(editor->caretXY());
+        editor->gotoDefinition(editor->caretPos());
     }
 }
 
 
 void MainWindow::on_actionFind_references_triggered()
 {
-    Editor * editor = mEditorManager->getEditor();
-    if (editor) {
-        CppRefacter refactor(this);
-        refactor.findOccurence(editor, editor->caretXY());
+    Editor *editor = mEditorManager->getEditor();
+    if (!editor)
+        return;
+    CppRefactor refactor(mProject, openedEditorContentProvider(this),
+                                     openedEditorProvider(this));
+    SymbolReferenceResults references;
+    if (refactor.findOccurrences(editor, editor->caretPos(), references)) {
+        addSymbolReferenceResults(references);
         showSearchPanel(false);
     }
+}
+
+
+void MainWindow::on_actionLocate_in_Class_Browser_triggered()
+{
+    QModelIndex index = classBrowserIndexForCurrentSymbol(
+                mEditorManager->getEditor(), mClassBrowserModel);
+    if (!index.isValid())
+        return;
+    showHideInfosTab(ui->tabStructure, true);
+    ui->actionStructure->setChecked(true);
+    ui->tabExplorer->setCurrentWidget(ui->tabStructure);
+    stretchExplorerPanel(true);
+    for (QModelIndex parent = index.parent(); parent.isValid(); parent = parent.parent())
+        ui->classBrowser->expand(parent);
+    ui->classBrowser->setCurrentIndex(index);
+    ui->classBrowser->scrollTo(index, QAbstractItemView::PositionAtCenter);
 }
 
 
@@ -7422,7 +7547,7 @@ void MainWindow::on_actionNew_Project_triggered()
                 ui->projectView->setCurrentIndex(index);
             }
         }
-        scanActiveProject(true);
+        reparseActiveProject();
         if (pSettings->editor().parseTodos())
             mTodoParser->parseFiles(mProject->unitFiles());
         if (pSettings->ui().showProject())
@@ -7477,7 +7602,7 @@ void MainWindow::on_actionAdd_to_project_triggered()
         PProjectModelNode folderNode =  mProject->pointerToNode(node);
         foreach (const QString& filename, dialog.selectedFiles()) {
             PProjectUnit newUnit = mProject->addUnit(filename,folderNode);
-            mProject->cppParser()->addProjectFile(filename,true);
+            mProject->cppParser()->addProjectFile(filename);
 #ifdef ENABLE_VCS
             QString branch;
             if (pSettings->vcs().gitOk() && mProject->model()->iconProvider()->VCSRepository()->hasRepository(branch)) {
@@ -7499,7 +7624,6 @@ void MainWindow::on_actionAdd_to_project_triggered()
         }
         mProject->saveAll();
         updateProjectView();
-        CppParser::parseFileListNonBlocking(mProject->cppParser());
     }
 }
 
@@ -7598,33 +7722,27 @@ void MainWindow::on_classBrowser_doubleClicked(const QModelIndex &index)
     if (!statement) {
         return;
     }
-    QString filename;
-    int line;
-    Editor* currentEditor = mEditorManager->getEditor();
+    QString currentFile;
+    Editor *currentEditor = mEditorManager->getEditor();
+    if (currentEditor)
+        currentFile = currentEditor->filename();
+    StatementOccurrence declaration = statementDeclarationForNavigation(statement, currentFile);
+    StatementOccurrence definition = statementDefinitionForNavigation(statement);
+    StatementOccurrence target = declaration;
     if (currentEditor) {
-        if (statement->fileName == currentEditor->filename()
-                && statement->definitionFileName!=currentEditor->filename()) {
-            filename = statement->fileName;
-            line = statement->line;
-        } else if (statement->fileName != currentEditor->filename()
-                && statement->definitionFileName==currentEditor->filename()) {
-            filename = statement->definitionFileName;
-            line = statement->definitionLine;
-        } else if (currentEditor->caretY()==statement->line) {
-            filename = statement->definitionFileName;
-            line = statement->definitionLine;
-        } else {
-            filename = statement->fileName;
-            line = statement->line;
+        if (declaration.fileName == currentFile && definition.fileName != currentFile) {
+            target = declaration;
+        } else if (declaration.fileName != currentFile && definition.fileName == currentFile) {
+            target = definition;
+        } else if (currentEditor->caretLine() == declaration.range.start.line
+                   && definition.range.start.isValid()) {
+            target = definition;
         }
-    } else {
-        filename = statement->fileName;
-        line = statement->line;
     }
-    Editor* e = openFile(filename);
-    if (e) {
-        mEditorManager->activeEditorAndSetCaret(e, QSynedit::CharPos{0,line});
-    }
+    if (!target.range.start.isValid())
+        return;
+    openFileWithContext(target.fileName, FileType::None, QString(),
+                        QSynedit::CharPos{target.range.start.ch, target.range.start.line});
 }
 
 const PTodoParser &MainWindow::todoParser() const
@@ -7852,7 +7970,6 @@ void MainWindow::newProjectUnitFile(const QString& suffix)
 
     mProject->saveAll();
 
-    CppParser::parseFileListNonBlocking(mProject->cppParser());
     Editor * editor = mProject->openUnit(newUnit, false);
     mEditorManager->activeEditor(editor,true);
 #ifdef ENABLE_VCS
@@ -7950,7 +8067,7 @@ void MainWindow::reparseNonProjectEditors()
             Editor* e=(*mEditorManager)[i];
             if (!e->inProject()) {
                 if (!pSettings->codeCompletion().shareParser()) {
-                    resetCppParser(e->parser());
+                    reconfigureCppParser(e->parser(), {});
                 }
             }
         }
@@ -8057,7 +8174,8 @@ void MainWindow::initEditorActions()
     changeEditorActionParent(ui->actionToggle_Breakpoint, tr("Debug"));
     changeEditorActionParent(ui->actionGoto_Declaration, tr("Code"));
     changeEditorActionParent(ui->actionGoto_Definition, tr("Code"));
-    changeEditorActionParent(ui->actionFile_Properties, tr("Code"));
+    changeEditorActionParent(ui->actionLocate_in_Class_Browser, tr("Code"));
+    changeEditorActionParent(ui->actionFile_Properties, tr("File"));
     changeEditorActionParent(ui->actionLocate_in_Files_View, tr("Code"));
     changeEditorActionParent(ui->actionSwitchHeaderSource, tr("Code"));
 
@@ -8087,7 +8205,7 @@ void MainWindow::backupMenuForEditor(QMenu *menu, QList<QAction *> &backup)
         backup.append(action);
     }
     menu->clear();
-    connect(menu,&QMenu::aboutToShow,
+    connect(menu,&QMenu::aboutToShow, menu,
             [menu, backup] {
         foreach (QAction* action, backup) {
             if (action->isSeparator()) {
@@ -8097,7 +8215,7 @@ void MainWindow::backupMenuForEditor(QMenu *menu, QList<QAction *> &backup)
             }
         }
     });
-    connect(menu,&QMenu::aboutToHide,
+    connect(menu,&QMenu::aboutToHide, menu,
             [menu] {
         menu->clear();
     });
@@ -8172,7 +8290,7 @@ void MainWindow::setupSlotsForProject()
 
 void MainWindow::onProjectUnitAdded(const QString &filename)
 {
-    mProject->cppParser()->addProjectFile(filename,true);
+    mProject->cppParser()->addProjectFile(filename);
     if (pSettings->editor().parseTodos()) {
         mTodoParser->parseFile(filename,true);
     }
@@ -8193,8 +8311,7 @@ void MainWindow::onProjectUnitRenamed(const QString &oldFilename, const QString 
 {
     mProject->cppParser()->invalidateFile(oldFilename);
     mProject->cppParser()->removeProjectFile(oldFilename);
-    mProject->cppParser()->addProjectFile(newFilename,true);
-    CppParser::parseFileListNonBlocking(mProject->cppParser());
+    mProject->cppParser()->addProjectFile(newFilename);
     if (pSettings->editor().parseTodos()) {
         mTodoModel->removeTodosForFile(oldFilename);
         mTodoParser->parseFile(newFilename,true);
@@ -8416,106 +8533,106 @@ void MainWindow::on_actionAbout_triggered()
 
 void MainWindow::on_actionRename_Symbol_triggered()
 {
-    Editor * editor = mEditorManager->getEditor();
-    if (!editor)
+    Editor *editor = mEditorManager->getEditor();
+    if (!editor || !editor->parser())
         return;
-    if (!editor->parser())
-        return;
-    editor->beginEditing();
-    QSynedit::CharPos oldCaret = editor->caretXY();
-    //    mClassBrowserModel->beginUpdate();
+    QSynedit::CharPos oldCaret = editor->caretPos();
     QCursor oldCursor = editor->cursor();
     editor->setCursor(Qt::CursorShape::WaitCursor);
-    auto action = finally([oldCursor,editor]{
-        editor->endEditing();
-//        mClassBrowserModel->EndTreeUpdate;
+    auto restoreCursor = finally([oldCursor, editor] {
         editor->setCursor(oldCursor);
     });
 
-    QStringList expression = editor->getExpressionAtPosition(oldCaret);
-    if (expression.isEmpty() && oldCaret.ch>=0) {
-        QSynedit::CharPos coord=oldCaret;
-        coord.ch--;
-        expression = editor->getExpressionAtPosition(coord);
+    QStringList expression = CppExpressionExtractor::extract(
+                editor, editor->syntaxer(), oldCaret);
+    if (expression.isEmpty() && oldCaret.ch > 0) {
+        expression = CppExpressionExtractor::extract(
+                    editor, editor->syntaxer(),
+                    QSynedit::CharPos{oldCaret.ch - 1, oldCaret.line});
     }
-
-    if (editor->inProject() && mProject) {
-        for (int i=0;i<mEditorManager->pageCount();i++) {
-            Editor * e=(*mEditorManager)[i];
-            if (e->modified())  {
-                //here we must reparse the file in sync, or rename may fail
-                CppParser::parseFileBlocking(mProject->cppParser(), editor->filename(), editor->inProject(), editor->contextFile(), false, false);
-            }
-        }
-
-        // Find it's definition
-        PStatement oldStatement = editor->parser()->findStatementOf(
-                        editor->filename(),
-                        expression,
-                        oldCaret.line);
-        // definition of the symbol not found
-        if (!oldStatement)
-            return;
-        // found but not in this file
-        if (editor->filename() != oldStatement->fileName
-            || editor->filename() != oldStatement->definitionFileName) {
-            // it's defined in system header, dont rename
-            if (mProject->cppParser()->isSystemHeaderFile(oldStatement->fileName)) {
-                QMessageBox::critical(editor,
-                            tr("Rename Error"),
-                            tr("Symbol '%1' is defined in system header.")
-                                      .arg(oldStatement->fullName));
-                return;
-            }
-            CppRefacter refactor(this);
-            refactor.findOccurence(editor,oldCaret);
-            showSearchPanel(true);
-            return;
-        }
+    if (expression.isEmpty())
+        return;
+    if (editor->modified()) {
+        CppParser::parseFileBlocking(editor->parser(), editor->filename(),
+                                      editor->contextFile(),
+                                      false);
     }
-    QString word;
-    //not in project
     PStatement oldStatement = editor->parser()->findStatementOf(
-                    editor->filename(),
-                    expression,
-                    oldCaret.line);
-    bool isUndefinedLocalVar = false;
-    if (!oldStatement) {
-        if (expression.length()!=1)
-            return;
-        word = expression[0];
-        isUndefinedLocalVar = true;
-    } else {
-        word = oldStatement->command;
-    }
-    if (word.isEmpty())
+                editor->filename(), expression, oldCaret.line);
+    bool isUndefinedLocalVar = !oldStatement;
+    if (isUndefinedLocalVar && expression.size() != 1)
         return;
-    if (isCppKeyword(word)) {
+    QString word = oldStatement ? oldStatement->command : expression.constFirst();
+    if (word.isEmpty() || isCppKeyword(word))
         return;
-    }
 
     bool ok;
     QString newWord = QInputDialog::getText(editor,
                                             tr("Rename Symbol"),
                                             tr("New Name"),
-                                            QLineEdit::Normal,word, &ok);
-    if (!ok)
+                                            QLineEdit::Normal, word, &ok);
+    if (!ok || word == newWord)
         return;
 
-    if (word == newWord)
-        return;
-
-    if (!editor->inProject() && editor->modified() ) {
-        //here we must reparse the file in sync, or rename may fail
-        CppParser::parseFileBlocking(editor->parser(), editor->filename(), editor->inProject(), editor->contextFile(), false, false);
-    }
-    CppRefacter refactor(this);
-
+    CppRefactor refactor(mProject, openedEditorContentProvider(this),
+                                     openedEditorProvider(this));
+    RenameResult result;
     if (isUndefinedLocalVar) {
-        refactor.renameUndefinedLocalVariable(editor,oldCaret,newWord);
+        result = refactor.renameUndefinedLocalVariable(editor, oldCaret, newWord);
     } else {
-        refactor.renameSymbol(editor,oldCaret,newWord);
+        std::optional<QVector<PStatement>> selectedOverloads;
+        QVector<PStatement> overloads = refactor.overloadsOf(editor, oldCaret);
+        if (overloads.size() > 1) {
+            QDialog dialog(editor);
+            dialog.setWindowTitle(tr("Rename Symbol"));
+            QVBoxLayout layout(&dialog);
+            QLabel label(tr("Select overloads to rename:"), &dialog);
+            QListWidget list(&dialog);
+            for (const PStatement &overload : overloads) {
+                QListWidgetItem *item = new QListWidgetItem(
+                            overload->fullName + statementDisplayArgs(overload), &list);
+                item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+                item->setCheckState(Qt::Checked);
+            }
+            QDialogButtonBox buttons(
+                        QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+            layout.addWidget(&label);
+            layout.addWidget(&list);
+            layout.addWidget(&buttons);
+            connect(&buttons, &QDialogButtonBox::accepted,
+                    &dialog, &QDialog::accept);
+            connect(&buttons, &QDialogButtonBox::rejected,
+                    &dialog, &QDialog::reject);
+            if (dialog.exec() != QDialog::Accepted)
+                return;
+            selectedOverloads = QVector<PStatement>{};
+            for (int i = 0; i < list.count(); ++i) {
+                if (list.item(i)->checkState() == Qt::Checked)
+                    selectedOverloads->append(overloads.at(i));
+            }
+        }
+        auto references = std::make_shared<SymbolReferenceResults>();
+        result = refactor.prepareRename(editor, oldCaret, newWord,
+                                        selectedOverloads, *references);
+        if (result == RenameResult::Success
+                && oldStatement->scope != StatementScope::Local) {
+            clearRenamePreview();
+            mPendingRenameReferences = references;
+            mPendingRenameResults = addSymbolReferenceResults(*references);
+            mPendingRenameEditor = editor;
+            mPendingRenameWord = newWord;
+            showSearchPanel(true);
+            ui->cbReplaceInHistory->setCurrentText(newWord);
+            return;
+        }
+        if (result == RenameResult::Success)
+            result = refactor.applyRename(editor, *references, newWord);
     }
+    if (result != RenameResult::Success) {
+        showRenameError(result);
+        return;
+    }
+    showSearchReplacePanel(false);
     editor->reparse();
     editor->checkSyntaxInBack();
     editor->reparseTodo();
@@ -8526,11 +8643,14 @@ void MainWindow::showSearchReplacePanel(bool show)
 {
     ui->replacePanel->setVisible(show);
     ui->cbSearchHistory->setDisabled(show);
+    ui->cbReplaceInHistory->setEnabled(!show || !mPendingRenameReferences);
     if (show && mSearchResultModel->currentResults()) {
         ui->cbReplaceInHistory->setCurrentText(
                     mSearchResultModel->currentResults()->keyword());
     }
-    mSearchResultModel->treeModel()->setSelectable(show);
+    mSearchResultModel->treeModel()->setSelectable(show && !mPendingRenameReferences);
+    if (!show)
+        clearRenamePreview();
 }
 
 void MainWindow::setFilesViewRoot(const QString &path, bool setOpenFolder)
@@ -8620,6 +8740,8 @@ void MainWindow::doGeneratePreprocessed()
 
 void MainWindow::updateProblemCaseOutput(POJProblemCase problemCase)
 {
+    ui->txtProblemCaseOutput->clearLineNumberHighlight();
+    ui->txtProblemCaseExpected->clearLineNumberHighlight();
     if (problemCase->testState == ProblemCaseTestState::Failed) {
         int diffLine=-1;
         if (problemCase->firstDiffLine!=-1) {
@@ -8636,6 +8758,7 @@ void MainWindow::updateProblemCaseOutput(POJProblemCase problemCase)
             if (ui->txtProblemCaseExpected->document()->blockCount()<=5000) {
                 ui->txtProblemCaseExpected->highlightLine(diffLine, mErrorColor);
             } else {
+                ui->txtProblemCaseExpected->highlightLineNumber(diffLine, mErrorColor);
                 ui->txtProblemCaseExpected->locateLine(diffLine);
             }
         } else {
@@ -8663,20 +8786,45 @@ void MainWindow::applyCurrentProblemCaseChanges()
 
 void MainWindow::on_btnReplace_clicked()
 {
-    //select all items by default
     PSearchResults results = mSearchResultModel->currentResults();
     if (!results) {
         return;
     }
+    if (mPendingRenameReferences && results == mPendingRenameResults) {
+        Editor *editor = mPendingRenameEditor.data();
+        if (!editor)
+            return;
+        CppRefactor refactor(mProject, openedEditorContentProvider(this),
+                                     openedEditorProvider(this));
+        RenameResult result = refactor.applyRename(
+                    editor, *mPendingRenameReferences, mPendingRenameWord);
+        if (result != RenameResult::Success) {
+            showRenameError(result);
+            return;
+        }
+        QVector<SymbolReferenceFile> renamedFiles = mPendingRenameReferences->files;
+        showSearchReplacePanel(false);
+        stretchMessagesPanel(false);
+        for (const SymbolReferenceFile &file : renamedFiles) {
+            Editor *modified = mEditorManager->getOpenedEditor(file.fileName);
+            if (!modified)
+                continue;
+            modified->reparse();
+            modified->checkSyntaxInBack();
+            modified->reparseTodo();
+        }
+        return;
+    }
     QString newWord = ui->cbReplaceInHistory->currentText();
     foreach (const PSearchResultTreeItem& file, results->results()) {
-        QVector<PSearchResultTreeItem> selections;
+        bool hasSelections = false;
         foreach(const PSearchResultTreeItem& item,file->results) {
             if (item->selected) {
-                selections.push_back(item);
+                hasSelections = true;
+                break;
             }
         }
-        if (selections.isEmpty())
+        if (!hasSelections)
             continue;
         Editor* editor = nullptr;
         if (ui->chkOpenFileInEditors->isChecked()) {
@@ -8694,7 +8842,6 @@ void MainWindow::on_btnReplace_clicked()
         std::shared_ptr<Editor> pEditor;
         if (editor) {
             editor->clearSelection();
-            editor->beginEditing();
         } else {
             needSave=true;
             pEditor = std::make_shared<Editor>(nullptr);
@@ -8710,25 +8857,15 @@ void MainWindow::on_btnReplace_clicked()
                 return;
             }
         }
-        while (!selections.isEmpty()) {
-            const PSearchResultTreeItem& item = selections.back();
-            selections.pop_back();
-            QString line = editor->lineText(item->line);
-            if (line.mid(item->start-1,results->keyword().length())!=results->keyword()) {
-                QMessageBox::critical(editor,
-                            tr("Replace Error"),
-                            tr("Contents has changed since last search!"));
-                if (!needSave)
-                    editor->endEditing();
-                return;
-            }
-            line.remove(item->start-1,results->keyword().length());
-            line.insert(item->start-1, newWord);
-            editor->replaceLine(item->line,line);
+        if (SearchResultReplacer::replaceSelected(
+                    *editor, *results, *file, newWord)
+                != SearchResultReplaceError::None) {
+            QMessageBox::critical(editor,
+                                  tr("Replace Error"),
+                                  tr("Contents has changed since last search!"));
+            return;
         }
-        if (!needSave) {
-            editor->endEditing();
-        } else {
+        if (needSave) {
             QByteArray realEncoding;
             QFile toFile(file->filename);
             try {
@@ -8821,6 +8958,14 @@ void MainWindow::on_actionMove_To_Other_View_triggered()
     }
 }
 
+void MainWindow::on_actionSplit_View_triggered()
+{
+    Editor * editor = mEditorManager->getEditor();
+    if (editor) {
+        mEditorManager->splitEditor(editor);
+    }
+}
+
 
 void MainWindow::on_actionC_C_Reference_triggered()
 {
@@ -8877,7 +9022,7 @@ void MainWindow::on_actionModify_Bookmark_Description_triggered()
 {
     Editor* editor = mEditorManager->getEditor();
     if (editor) {
-        int line = editor->caretY();
+        int line = editor->caretLine();
         PBookmark bookmark = mBookmarkModel->bookmark(editor->filename(),line);
         if (bookmark) {
             QString desc = QInputDialog::getText(editor,tr("Bookmark Description"),
@@ -9252,9 +9397,9 @@ QMap<QString, QString> MainWindow::macroVariables()
 
     if (e != nullptr && !e->inProject()) { // Non-project editor macros
         QString exeSuffix;
-        PCompilerSet compilerSet = pSettings->compilerSets().defaultSet();
-        if (compilerSet) {
-            exeSuffix = compilerSet->executableSuffix();
+        PCompilerSet defaultCompilerSet = pSettings->compilerSets().defaultSet();
+        if (defaultCompilerSet) {
+            exeSuffix = defaultCompilerSet->executableSuffix();
         } else {
             exeSuffix = DEFAULT_EXECUTABLE_SUFFIX;
         }
@@ -9304,6 +9449,15 @@ void MainWindow::on_actionTool_Window_Bars_triggered()
     ui->tabExplorer->setVisible(state);
     ui->tabMessages->setVisible(state);
     ui->actionTool_Window_Bars->setChecked(state);
+}
+
+void MainWindow::on_actionWord_Wrap_triggered(bool checked)
+{
+    // word wrap is a per-editor state; the global setting (options dialog)
+    // is only the default for newly created editors
+    Editor *e = mEditorManager->getEditor();
+    if (e)
+        e->setWordWrap(checked);
 }
 
 void MainWindow::on_actionStatus_Bar_triggered()
@@ -9531,7 +9685,6 @@ void MainWindow::on_actionNew_Header_triggered()
         PProjectUnit newUnit=mProject->addUnit(headerFilename,mProject->rootNode());
         mProject->saveAll();
 
-        CppParser::parseFileListNonBlocking(mProject->cppParser());
         setProjectViewCurrentUnit(newUnit);
         updateProjectView();
 
@@ -9581,8 +9734,10 @@ void MainWindow::on_actionNew_Class_triggered()
         header.append(QString("#define %1").arg(header_macro));
         header.append("");
         if (dialog.baseClass()) {
+            StatementOccurrence declaration = statementDeclarationForNavigation(
+                        dialog.baseClass(), QString());
             header.append(QString("#include \"%1\"").arg(extractRelativePath(mProject->directory(),
-                                                                             dialog.baseClass()->fileName)));
+                                                                             declaration.fileName)));
             header.append("");
             header.append(QString("class %1 : public %2 {").arg(dialog.className(),
                                                                 dialog.baseClass()->fullName));
@@ -9608,7 +9763,6 @@ void MainWindow::on_actionNew_Class_triggered()
         newUnit=mProject->addUnit(sourceFilename,mProject->rootNode());
         setProjectViewCurrentUnit(newUnit);
         mProject->saveAll();
-        CppParser::parseFileListNonBlocking(mProject->cppParser());
         updateProjectView();
 
         openFile(headerFilename);
@@ -10231,9 +10385,9 @@ void MainWindow::on_actionGo_to_Line_triggered()
         return;
     bool ok;
     int line=QInputDialog::getInt(e,tr("Go to Line"),tr("Line"),
-                                    e->caretY(),1,e->lineCount(),
+                                    e->caretLine(),1,e->lineCount(),
                                     1,&ok) - 1; //editor line starts with 0
-    if (ok && line!=e->caretY()) {
+    if (ok && line!=e->caretLine()) {
         e->setCaretPosition(QSynedit::CharPos{0,line});
         e->setFocus();
     }
@@ -10692,7 +10846,7 @@ void MainWindow::on_actionToggle_Bookmark_triggered()
     if (editor) {
         if (editor->lineCount()<=0)
             return;
-        int line = editor->caretY();
+        int line = editor->caretLine();
         editor->toggleBookmark(line);
         if (editor->hasBookmark(line)) {
             QString desc = QInputDialog::getText(editor,tr("Bookmark Description"),
@@ -10816,13 +10970,13 @@ void MainWindow::on_actionReparse_Code_triggered()
     Editor * e = mEditorManager->getEditor();
     if (!e) {
         if (mProject && mProject->cppParser()) {
-            scanActiveProject(true);
+            reparseActiveProject();
         }
     } else {
         if (mProject && e->inProject())
-            scanActiveProject(true);
+            reparseActiveProject();
         else if (e->parser()){
-            resetCppParser(e->parser());
+            reconfigureCppParser(e->parser(), {});
             e->reparse();
         }
     }

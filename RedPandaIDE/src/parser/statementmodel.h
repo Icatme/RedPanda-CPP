@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2020-2022 Roy Qu (royqh1979@gmail.com)
+ * Copyright (C) 2020-2026 Roy Qu (royqh1979@gmail.com)
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -34,33 +34,54 @@ public:
     const StatementMap& childrenStatements(const PStatement& statement = PStatement()) const {
         if (!statement) {
             return mGlobalStatements;
+        } else if (statement->kind == StatementKind::Namespace) {
+            return std::dynamic_pointer_cast<NamespaceStatement>(statement)->children;
         } else {
-            return statement->children;
+            return std::dynamic_pointer_cast<Statement>(statement)->children;
         }
     }
-    const StatementMap& childrenStatements(std::weak_ptr<Statement> statement) const { return childrenStatements(statement.lock()); }
-    void clear() {
-        mCount=0;
-        mGlobalStatements.clear();
-#ifdef QT_DEBUG
-        mAllStatements.clear();
-#endif
+    const StatementMap& childrenStatements(std::weak_ptr<AbstractStatement> statement) const {
+        return childrenStatements(statement.lock());
     }
+    template<typename Func>
+    void forEachStatement(Func &&func) const {
+        for (const PStatement &statement : mGlobalStatements)
+            forEachStatementTree(statement, func);
+    }
+    void clear();
     int count() const { return mCount; }
+    void addDeclaration(const PStatement &statement, const QString &fileName,
+                        const SourceRange &range, const QString &boundaryAncestor,
+                        const DeclSpecifierProperties &properties);
+    void addNamespaceDeclaration(const PStatement &statement,
+                                 const QString &fileName,
+                                 const SourceRange &range,
+                                 const QString &boundaryAncestor,
+                                 bool isInline);
+    bool hasDeclarationInFile(const PStatement &statement, const QString &fileName) const;
+    bool isInFile(const PStatement &statement, const QString &fileName) const;
+    void removeDeclarations(const PStatement &statement, const QString &fileName);
+    void removeNamespaceDeclarations(const PStatement &statement, const QString &fileName);
 #ifdef QT_DEBUG
-    void dump(const QString& logFile);
-    void dumpAll(const QString& logFile);
+    void dump(const QString& logFile) const;
 #endif
 private:
+    template<typename Func>
+    void forEachStatementTree(const PStatement &statement, Func &func) const {
+        func(statement);
+        if (statement->kind == StatementKind::InlineAlias)
+            return;
+        for (const PStatement &child : childrenStatements(statement))
+            forEachStatementTree(child, func);
+    }
+    void clearStatementTree(const PStatement &statement);
+    int subtreeCount(const PStatement &statement) const;
     void addMember(StatementMap& map, const PStatement& statement);
-    int deleteMember(StatementMap& map, const PStatement& statement);
-    void dumpStatementMap(StatementMap& map, QTextStream& out, int level);
+    bool deleteMember(StatementMap& map, const PStatement& statement);
+    void dumpStatementMap(const StatementMap& map, QTextStream& out, int level) const;
 private:
     int mCount;
-    StatementMap mGlobalStatements;  //may have overloaded functions, so use PStatementList to store
-#ifdef QT_DEBUG
-    StatementList mAllStatements;
-#endif
+    StatementMap mGlobalStatements;  //may have overloaded functions, so use QMultiMap
 };
 
 #endif // STATEMENTMODEL_H
